@@ -116,10 +116,27 @@ jobs:
         if: matrix.os_kind == 'windows'
         shell: pwsh
         run: |
+          # Load the VS developer environment so `cl` is on PATH (the bare
+          # windows-11-arm image does not put it there for pwsh steps).
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath | Select-Object -First 1
+            if (-not $vsPath) { $vsPath = & $vswhere -latest -property installationPath | Select-Object -First 1 }
+            Write-Host "VS install: $vsPath"
+            $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvarsall.bat"
+            if (Test-Path $vcvars) {
+              cmd /c "`"$vcvars`" arm64 > $null 2>&1"
+              # Import the environment vcvars set up for this process.
+              cmd /c "`"$vcvars`" arm64 && set" | ForEach-Object {
+                if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($Matches[1])" -Value $Matches[2] }
+              }
+            }
+          }
+          Write-Host "cl: $((Get-Command cl -ErrorAction SilentlyContinue).Source)"
           python ./configure.py --build-targets=cli,shared --without-documentation
-          if (Test-Path Makefile) { ninja 2>$null; if ($LASTEXITCODE -ne 0) { make -j4 } }
-          elseif (Test-Path build.ninja) { ninja }
-          else { & ./configure.py --build-targets=cli,shared --without-documentation; ninja }
+          if ($LASTEXITCODE -ne 0) { throw "configure failed" }
+          if (Test-Path build.ninja) { ninja -j4 }
+          elseif (Test-Path Makefile) { make -j4 }
           Get-ChildItem botan*.exe, botan.exe -ErrorAction SilentlyContinue | Format-Table Name, Length
 
       - name: Benchmark SHA-3 (Windows, documents missing dispatch)
