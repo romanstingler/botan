@@ -2,11 +2,12 @@ name: SHA3 ARM bench (PR #6255)
 
 # Manual-only, native hardware benchmarking for the ARMv8 SHA-3 Keccak
 # permutation. Not part of normal CI. Runs on GitHub-hosted ARM runners:
-#   ubuntu-26.04-arm  -> Azure Cobalt 100 (Arm v9 server core, 3.4 GHz)
-#   windows-11-arm    -> Azure ARM64 (Cobalt-family host; SHA3 never dispatched
-#                         on Windows - see cpuid_aarch64.cpp win path - so this
-#                         documents the detection gap, it is not a perf A/B)
+#   ubuntu-26.04-arm  -> Azure Cobalt 100 host; lscpu reports Neoverse-N2
+#                         (Arm v9), HWCAP includes sha3 + svesha3.
 #   macos-26          -> Apple M1 (Arm v8.5-A, FEAT_SHA3 optional extension)
+# Windows is intentionally excluded: keccak_perm_armv8 is skipped for MSVC
+# ("incompatible compiler") and the Windows CPUID path never sets the SHA3
+# bit, so no native-vs-scalar A/B is obtainable there today.
 # No emulation anywhere: every job executes on native ARM silicon.
 
 on:
@@ -35,9 +36,6 @@ jobs:
           - label: "ubuntu-26.04-arm"
             runner: ubuntu-26.04-arm
             os_kind: linux
-          - label: "windows-11-arm"
-            runner: windows-11-arm
-            os_kind: windows
           - label: "macos-26 (M1)"
             runner: macos-26
             os_kind: macos
@@ -62,12 +60,11 @@ jobs:
             sysctl -n machdep.cpu.brand_string || true
             sysctl -n hw.optional.armv8_2_sha3 || true
             sysctl -n hw.optional.armv8_2_sha512 || true
-          else
-            echo "Windows ARM64 runner"
-            powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores | Format-List"
           fi
 
-      # ---- Linux (Cobalt 100) ----
+      # ---- Linux (Cobalt 100 / Neoverse-N2) ----
+      # cli,shared builds libbotan next to the CLI; LD_LIBRARY_PATH is
+      # required or the loader cannot find libbotan-3.so.15.
       - name: Build Botan (Linux)
         if: matrix.os_kind == 'linux'
         shell: bash
@@ -75,14 +72,15 @@ jobs:
           set -euo pipefail
           python3 ./configure.py --build-targets=cli,shared --without-documentation
           make -j"$(nproc)"
-          ls -l botan
-          ./botan version || true
+          ls -l botan libbotan-3.so*
+          LD_LIBRARY_PATH="$PWD" ./botan version
 
       - name: Benchmark SHA-3 (Linux)
         if: matrix.os_kind == 'linux'
         shell: bash
         env:
           SHA3_BENCH_JSON: sha3-bench-linux.json
+          LD_LIBRARY_PATH: ${{ github.workspace }}
         run: |
           set -euo pipefail
           python3 .github/bench_sha3.py --botan ./botan \
@@ -90,6 +88,8 @@ jobs:
           cat sha3-bench-linux.json
 
       # ---- macOS (Apple M1) ----
+      # The dylib install_name is absolute (/usr/local/lib/...), which does
+      # not exist before `make install`; DYLD_LIBRARY_PATH overrides it.
       - name: Build Botan (macOS)
         if: matrix.os_kind == 'macos'
         shell: bash
@@ -97,58 +97,20 @@ jobs:
           set -euo pipefail
           python3 ./configure.py --cc=xcode --build-targets=cli,shared --without-documentation
           make -j"$(sysctl -n hw.ncpu)"
-          ls -l botan
-          ./botan version || true
+          ls -l botan libbotan-3.*.dylib
+          DYLD_LIBRARY_PATH="$PWD" ./botan version
 
       - name: Benchmark SHA-3 (macOS)
         if: matrix.os_kind == 'macos'
         shell: bash
         env:
           SHA3_BENCH_JSON: sha3-bench-macos.json
+          DYLD_LIBRARY_PATH: ${{ github.workspace }}
         run: |
           set -euo pipefail
           python3 .github/bench_sha3.py --botan ./botan \
             --repeats "${{ inputs.repeats }}" --msec "${{ inputs.msec }}"
           cat sha3-bench-macos.json
-
-      # ---- Windows (detection-gap documentation; no SHA-3 dispatch today) ----
-      - name: Build Botan (Windows)
-        if: matrix.os_kind == 'windows'
-        shell: pwsh
-        run: |
-          # Load the VS developer environment so `cl` is on PATH (the bare
-          # windows-11-arm image does not put it there for pwsh steps).
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (Test-Path $vswhere) {
-            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath | Select-Object -First 1
-            if (-not $vsPath) { $vsPath = & $vswhere -latest -property installationPath | Select-Object -First 1 }
-            Write-Host "VS install: $vsPath"
-            $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvarsall.bat"
-            if (Test-Path $vcvars) {
-              cmd /c "`"$vcvars`" arm64 > $null 2>&1"
-              # Import the environment vcvars set up for this process.
-              cmd /c "`"$vcvars`" arm64 && set" | ForEach-Object {
-                if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($Matches[1])" -Value $Matches[2] }
-              }
-            }
-          }
-          Write-Host "cl: $((Get-Command cl -ErrorAction SilentlyContinue).Source)"
-          python ./configure.py --build-targets=cli,shared --without-documentation
-          if ($LASTEXITCODE -ne 0) { throw "configure failed" }
-          if (Test-Path build.ninja) { ninja -j4 }
-          elseif (Test-Path Makefile) { make -j4 }
-          Get-ChildItem botan*.exe, botan.exe -ErrorAction SilentlyContinue | Format-Table Name, Length
-
-      - name: Benchmark SHA-3 (Windows, documents missing dispatch)
-        if: matrix.os_kind == 'windows'
-        shell: pwsh
-        run: |
-          $exe = Get-ChildItem botan*.exe, botan.exe | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $exe) { $exe = (Get-ChildItem -Recurse -Filter "botan*.exe" | Select-Object -First 1).FullName }
-          Write-Host "using $exe"
-          & $exe speed --msec=2000 --buf-size=1024 "SHA-3(256)" "SHA-3(512)" "SHAKE-128(256)"
-          Write-Host "`n--- with --clear-cpuid=armv8sha3 (expect identical: SHA3 bit is never set on Windows) ---"
-          & $exe speed --msec=2000 --buf-size=1024 --clear-cpuid=armv8sha3 "SHA-3(256)" "SHA-3(512)" "SHAKE-128(256)"
 
       - name: Upload bench JSON
         if: always()
