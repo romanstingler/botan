@@ -73,7 +73,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 ./configure.py --build-targets=cli --without-documentation
+          python3 ./configure.py --build-targets=cli,shared --without-documentation
           make -j"$(nproc)"
           ls -l botan
           ./botan version || true
@@ -95,7 +95,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 ./configure.py --cc=xcode --build-targets=cli --without-documentation
+          python3 ./configure.py --cc=xcode --build-targets=cli,shared --without-documentation
           make -j"$(sysctl -n hw.ncpu)"
           ls -l botan
           ./botan version || true
@@ -116,10 +116,10 @@ jobs:
         if: matrix.os_kind == 'windows'
         shell: pwsh
         run: |
-          python ./configure.py --build-targets=cli --without-documentation
+          python ./configure.py --build-targets=cli,shared --without-documentation
           if (Test-Path Makefile) { ninja 2>$null; if ($LASTEXITCODE -ne 0) { make -j4 } }
           elseif (Test-Path build.ninja) { ninja }
-          else { & ./configure.py --build-targets=cli --without-documentation; ninja }
+          else { & ./configure.py --build-targets=cli,shared --without-documentation; ninja }
           Get-ChildItem botan*.exe, botan.exe -ErrorAction SilentlyContinue | Format-Table Name, Length
 
       - name: Benchmark SHA-3 (Windows, documents missing dispatch)
