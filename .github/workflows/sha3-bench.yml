@@ -1,0 +1,142 @@
+name: SHA3 ARM bench (PR #6255)
+
+# Manual-only, native hardware benchmarking for the ARMv8 SHA-3 Keccak
+# permutation. Not part of normal CI. Runs on GitHub-hosted ARM runners:
+#   ubuntu-26.04-arm  -> Azure Cobalt 100 (Arm v9 server core, 3.4 GHz)
+#   windows-11-arm    -> Azure ARM64 (Cobalt-family host; SHA3 never dispatched
+#                         on Windows - see cpuid_aarch64.cpp win path - so this
+#                         documents the detection gap, it is not a perf A/B)
+#   macos-26          -> Apple M1 (Arm v8.5-A, FEAT_SHA3 optional extension)
+# No emulation anywhere: every job executes on native ARM silicon.
+
+on:
+  workflow_dispatch:
+    inputs:
+      repeats:
+        description: "Median samples per configuration"
+        required: true
+        default: "5"
+      msec:
+        description: "botan speed --msec per run"
+        required: true
+        default: "2000"
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: "bench ${{ matrix.label }}"
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "ubuntu-26.04-arm"
+            runner: ubuntu-26.04-arm
+            os_kind: linux
+          - label: "windows-11-arm"
+            runner: windows-11-arm
+            os_kind: windows
+          - label: "macos-26 (M1)"
+            runner: macos-26
+            os_kind: macos
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Identify CPU (native)
+        shell: bash
+        run: |
+          echo "runner=${{ matrix.label }}"
+          uname -a
+          if [ "${{ matrix.os_kind }}" = "linux" ]; then
+            lscpu | head -40 || true
+            echo "--- /proc/cpuinfo (first CPU) ---"
+            head -60 /proc/cpuinfo || true
+            echo "--- HWCAP flags relevant to SHA-3/aarch64 ---"
+            grep -m1 "^Features" /proc/cpuinfo || true
+          elif [ "${{ matrix.os_kind }}" = "macos" ]; then
+            sysctl -n machdep.cpu.brand_string || true
+            sysctl -n hw.optional.armv8_2_sha3 || true
+            sysctl -n hw.optional.armv8_2_sha512 || true
+          else
+            echo "Windows ARM64 runner"
+            powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores | Format-List"
+          fi
+
+      # ---- Linux (Cobalt 100) ----
+      - name: Build Botan (Linux)
+        if: matrix.os_kind == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 ./configure.py --build-targets=cli --without-documentation
+          make -j"$(nproc)"
+          ls -l botan
+          ./botan version || true
+
+      - name: Benchmark SHA-3 (Linux)
+        if: matrix.os_kind == 'linux'
+        shell: bash
+        env:
+          SHA3_BENCH_JSON: sha3-bench-linux.json
+        run: |
+          set -euo pipefail
+          python3 .github/bench_sha3.py --botan ./botan \
+            --repeats "${{ inputs.repeats }}" --msec "${{ inputs.msec }}"
+          cat sha3-bench-linux.json
+
+      # ---- macOS (Apple M1) ----
+      - name: Build Botan (macOS)
+        if: matrix.os_kind == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 ./configure.py --cc=xcode --build-targets=cli --without-documentation
+          make -j"$(sysctl -n hw.ncpu)"
+          ls -l botan
+          ./botan version || true
+
+      - name: Benchmark SHA-3 (macOS)
+        if: matrix.os_kind == 'macos'
+        shell: bash
+        env:
+          SHA3_BENCH_JSON: sha3-bench-macos.json
+        run: |
+          set -euo pipefail
+          python3 .github/bench_sha3.py --botan ./botan \
+            --repeats "${{ inputs.repeats }}" --msec "${{ inputs.msec }}"
+          cat sha3-bench-macos.json
+
+      # ---- Windows (detection-gap documentation; no SHA-3 dispatch today) ----
+      - name: Build Botan (Windows)
+        if: matrix.os_kind == 'windows'
+        shell: pwsh
+        run: |
+          python ./configure.py --build-targets=cli --without-documentation
+          if (Test-Path Makefile) { ninja 2>$null; if ($LASTEXITCODE -ne 0) { make -j4 } }
+          elseif (Test-Path build.ninja) { ninja }
+          else { & ./configure.py --build-targets=cli --without-documentation; ninja }
+          Get-ChildItem botan*.exe, botan.exe -ErrorAction SilentlyContinue | Format-Table Name, Length
+
+      - name: Benchmark SHA-3 (Windows, documents missing dispatch)
+        if: matrix.os_kind == 'windows'
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem botan*.exe, botan.exe | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $exe) { $exe = (Get-ChildItem -Recurse -Filter "botan*.exe" | Select-Object -First 1).FullName }
+          Write-Host "using $exe"
+          & $exe speed --msec=2000 --buf-size=1024 "SHA-3(256)" "SHA-3(512)" "SHAKE-128(256)"
+          Write-Host "`n--- with --clear-cpuid=armv8sha3 (expect identical: SHA3 bit is never set on Windows) ---"
+          & $exe speed --msec=2000 --buf-size=1024 --clear-cpuid=armv8sha3 "SHA-3(256)" "SHA-3(512)" "SHAKE-128(256)"
+
+      - name: Upload bench JSON
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sha3-bench-${{ matrix.os_kind }}
+          path: sha3-bench-*.json
+          if-no-files-found: ignore
